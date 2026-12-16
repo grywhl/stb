@@ -2,11 +2,11 @@ import createSuperTappetBros from "./super-tappet-bros.mjs";
 
 const WIDTH = 256, HEIGHT = 240, STEP_MS = 1000 / 60;
 const TITLE = 1, INTRO = 2, CELEBRATING = 4, THANKS = 8, COMPLETED = 16, TRANSITION = 64;
+const DRIVE = 128, DELIVERED = 256;
+const DRIVE_KEY = "SuperTappetBros.drive.v1";
 const START = 8, RING = 0x200, RATE = 44100, AUDIO_CHUNK = 1024;
 const SAVE_KEY = "SuperTappetBros.garage.v1", SAVE_MAX = 65536;
 const canvas = document.getElementById("game");
-const context = canvas.getContext("2d", {alpha: false});
-const picture = context.createImageData(WIDTH, HEIGHT);
 const keys = new Set(), pulses = new Set(), blockedKeys = new Set();
 const pointers = new Map(), slots = [null, null], padHistory = new Map();
 const keyMaps = [
@@ -20,7 +20,7 @@ const shortcuts = new Set(["Tab", "Backspace", "Escape", "F2", "F5", "F9", "KeyM
 let wasm = null, ready = false, frames = 0, previousState = 0;
 let lastTime = null, accumulated = 0, baselinePads = true;
 let focused = document.hasFocus(), lastSaved = "";
-let audio = null, nextAudio = 0;
+let audio = null, nextAudio = 0, radio = null, station = 0;
 const audioSources = new Set();
 
 function state() { return ready ? wasm._wb_state() : 0; }
@@ -29,24 +29,27 @@ function finishing(flags) { return !!(flags & (CELEBRATING | THANKS | TRANSITION
 
 /* A read-only inspection point for browser tests; there is no alternate action or winning path. */
 export function getState() {
+    const flags = state();
+    const drive = flags & DRIVE ? Object.fromEntries(
+        ["phase", "tick", "phaseTick", "brake", "station", "passenger", "paused", "soup", "dunkin"]
+            .map((name, i) => [name, wasm._wb_drive_state(i)])) : null;
     return {
-        ready, flags: state(), frames, audio: audio ? audio.state : "locked",
+        ready, flags, drive, frames, audio: audio ? audio.state : "locked",
         actors: ready ? [0, 1].map(p => ({x: wasm._wb_actor(p, 0), y: wasm._wb_actor(p, 1),
             holding: wasm._wb_actor(p, 2), carrier: wasm._wb_actor(p, 3), stand: wasm._wb_actor(p, 4)})) : []
     };
 }
 
-function paint() {
-    if (!ready) return;
-    const ptr = wasm._wb_pixels();
-    // Any Wasm call may grow memory. Obtain the current heap only after that call.
-    picture.data.set(wasm.HEAPU8.subarray(ptr, ptr + WIDTH * HEIGHT * 4));
-    context.putImageData(picture, 0, 0);
+function delivered() {
+    try { return localStorage.getItem(DRIVE_KEY) === "1"; }
+    catch (_) { return false; }
 }
 
 function saveNow() {
     if (!ready) return false;
     try {
+        // Keep the existing binary repair save compatible with older pages.
+        if (state() & DELIVERED) localStorage.setItem(DRIVE_KEY, "1");
         const length = wasm._wb_save();
         if (!length || length > SAVE_MAX) return false;
         const ptr = wasm._wb_save_buffer();
@@ -82,7 +85,25 @@ function loadSaved() {
     } catch (_) { return false; }
 }
 
+// Live streams use a single media element. Browser autoplay rules require
+// a gesture, and an unavailable station must never block the game or effects.
+function syncRadio(next, gesture = false) {
+    if (!radio) return;
+    if (next !== station) {
+        radio.pause();
+        station = next;
+        if (!next) {
+            radio.removeAttribute("src");
+            radio.load();
+            return;
+        }
+        radio.src = wasm.UTF8ToString(next);
+    } else if (!gesture || !radio.paused || !next) return;
+    radio.play().catch(() => {});
+}
+
 function stopAudio() {
+    syncRadio(0);
     for (const source of audioSources) {
         try { source.stop(); } catch (_) { /* already finished */ }
     }
@@ -111,18 +132,23 @@ function fillAudio() {
 
 function unlockAudio() {
     if (!ready || !active()) return;
-    const Audio = window.AudioContext || window.webkitAudioContext;
-    if (!Audio) return;
+    if (!radio && window.Audio) {
+        radio = new Audio();
+        radio.volume = 0.36;
+    }
+    syncRadio(wasm._radio_url(), true);
+    const Context = window.AudioContext || window.webkitAudioContext;
+    if (!Context) return;
     try {
         // Creation/resume happens in the existing key/touch gesture, without an extra HTML play button.
-        if (!audio) audio = new Audio({sampleRate: RATE, latencyHint: "interactive"});
+        if (!audio) audio = new Context({sampleRate: RATE, latencyHint: "interactive"});
         if (audio.state === "suspended") audio.resume().then(fillAudio).catch(() => {});
         else fillAudio();
     } catch (_) { /* A browser without audio still presents the same game. */ }
 }
 
-function freshPress() {
-    if (ready && active()) wasm._wb_key_pressed();
+function freshPress(ch = 0) {
+    if (ready && active()) wasm._wb_key_pressed(ch);
 }
 
 function cancelPointers() {
@@ -150,7 +176,7 @@ function interrupted() {
 
 function shortcut(code) {
     const flags = state();
-    if (!ready || (flags & (TITLE | INTRO)) || finishing(flags)) return;
+    if (!ready || (flags & (TITLE | INTRO | DRIVE)) || finishing(flags)) return;
     if (code === "Tab") wasm._wb_action(1);
     else if (code === "Backspace") wasm._wb_action(2);
     else if (code === "F2") wasm._wb_action(3);
@@ -173,7 +199,7 @@ window.addEventListener("keydown", event => {
     if (blockedKeys.has(code) || event.repeat || keys.has(code)) return;
     keys.add(code); pulses.add(code);
     unlockAudio();
-    freshPress();
+    freshPress(code === "Escape" ? 27 : event.key.length === 1 ? event.key.toUpperCase().charCodeAt(0) : 0);
     shortcut(code);
 }, {passive: false});
 
@@ -193,7 +219,7 @@ function point(event) {
 // Every button can acknowledge dialogue; only the primary pointer below is a gameplay gesture or title Start.
 window.addEventListener("mousedown", event => {
     if (event.sourceCapabilities?.firesTouchEvents) return;
-    if (ready && active()) { unlockAudio(); freshPress(); }
+    if (ready && active() && !(state() & DRIVE)) { unlockAudio(); freshPress(); }
 });
 
 window.addEventListener("pointerdown", event => {
@@ -210,7 +236,7 @@ window.addEventListener("pointerdown", event => {
     if (!entry.cancelled) {
         unlockAudio();
         // Either dialogue also accepts a fresh third touch or a touch in the letterbox.
-        freshPress();
+        if (!(state() & DRIVE)) freshPress();
         entry.slot = slots.findIndex(slot => slot === null);
         if (entry.slot >= 0) slots[entry.slot] = entry;
     }
@@ -332,11 +358,15 @@ function animate(time) {
         frames++;
         accumulated -= STEP_MS;
         const nextState = state();
-        if ((nextState & COMPLETED) && !(previousState & COMPLETED)) saveNow();
+        // A title selection belongs to the title even if the pointer is
+        // still down on the first frame of the replay (and vice versa).
+        if ((nextState ^ previousState) & DRIVE) cancelPointers();
+        if (nextState & ~previousState & (COMPLETED | DELIVERED)) saveNow();
         previousState = nextState;
         if (frames % 300 === 0) saveNow();
     }
-    paint();
+    if (count) wasm._wb_paint();
+    syncRadio(wasm._radio_url());
     fillAudio();
 }
 
@@ -357,12 +387,13 @@ window.addEventListener("pagehide", interrupted);
 window.addEventListener("resize", cancelPointers);
 
 try {
-    wasm = await createSuperTappetBros({locateFile: path => new URL(path, import.meta.url).href});
+    wasm = await createSuperTappetBros({canvas, locateFile: path => new URL(path, import.meta.url).href});
     if (!wasm._wb_init()) throw new Error("The Garage assets or game could not be initialized.");
     loadSaved();
+    if (!wasm._wb_start(+delivered())) throw new Error("Driving with Soup could not be initialized.");
     ready = true;
     previousState = state();
-    paint();
+    wasm._wb_paint();
     requestAnimationFrame(animate);
 } catch (error) {
     // The exported page deliberately contains only the canvas. Diagnostics belong in the browser console.
