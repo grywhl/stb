@@ -2,8 +2,12 @@ import createSuperTappetBros from "./super-tappet-bros.mjs";
 
 const WIDTH = 256, HEIGHT = 240, STEP_MS = 1000 / 60;
 const TITLE = 1, INTRO = 2, CELEBRATING = 4, THANKS = 8, COMPLETED = 16, TRANSITION = 64;
-const DRIVE = 128, DELIVERED = 256;
+const DRIVE = 128, DELIVERED = 256, RACE = 512, MUSIC_WON = 1024, DUNKIN_DELIVERED = 2048;
+const ON_ROAD = DRIVE | RACE;
+const OPENED_KEY = "SuperTappetBros.opened.v1";
+const MUSIC_KEY = "SuperTappetBros.music.v1";
 const DRIVE_KEY = "SuperTappetBros.drive.v1";
+const DUNKIN_KEY = "SuperTappetBros.dunkin.v1";
 const START = 8, RING = 0x200, RATE = 44100, AUDIO_CHUNK = 1024;
 const SAVE_KEY = "SuperTappetBros.garage.v1", SAVE_MAX = 65536;
 const canvas = document.getElementById("game");
@@ -18,6 +22,7 @@ const keyMaps = [
 ];
 const shortcuts = new Set(["Tab", "Backspace", "Escape", "F2", "F5", "F9", "KeyM"]);
 let wasm = null, ready = false, frames = 0, previousState = 0;
+let repair = false, layoutChanged = true, gutterFade = 0;
 let lastTime = null, accumulated = 0, baselinePads = true;
 let focused = document.hasFocus(), lastSaved = "";
 let audio = null, nextAudio = 0, radio = null, station = 0;
@@ -31,17 +36,21 @@ function finishing(flags) { return !!(flags & (CELEBRATING | THANKS | TRANSITION
 export function getState() {
     const flags = state();
     const drive = flags & DRIVE ? Object.fromEntries(
-        ["phase", "tick", "phaseTick", "brake", "station", "passenger", "paused", "soup", "dunkin"]
+        ["phase", "tick", "phaseTick", "brake", "station", "passenger", "paused", "soup", "dunkin", "brakeUsed",
+            "sponsored", "rewinding", "look"]
+            .map((name, i) => [name, wasm._wb_drive_state(i)])) : null;
+    const race = flags & RACE ? Object.fromEntries(
+        ["phase", "tick", "phaseTick", "place", "speed", "position", "paused", "traced", "drawing", "lines", "x"]
             .map((name, i) => [name, wasm._wb_drive_state(i)])) : null;
     return {
-        ready, flags, drive, frames, audio: audio ? audio.state : "locked",
+        ready, flags, drive, race, frames, audio: audio ? audio.state : "locked",
         actors: ready ? [0, 1].map(p => ({x: wasm._wb_actor(p, 0), y: wasm._wb_actor(p, 1),
             holding: wasm._wb_actor(p, 2), carrier: wasm._wb_actor(p, 3), stand: wasm._wb_actor(p, 4)})) : []
     };
 }
 
-function delivered() {
-    try { return localStorage.getItem(DRIVE_KEY) === "1"; }
+function savedFlag(key) {
+    try { return localStorage.getItem(key) === "1"; }
     catch (_) { return false; }
 }
 
@@ -50,6 +59,8 @@ function saveNow() {
     try {
         // Keep the existing binary repair save compatible with older pages.
         if (state() & DELIVERED) localStorage.setItem(DRIVE_KEY, "1");
+        if (state() & MUSIC_WON) localStorage.setItem(MUSIC_KEY, "1");
+        if (state() & DUNKIN_DELIVERED) localStorage.setItem(DUNKIN_KEY, "1");
         const length = wasm._wb_save();
         if (!length || length > SAVE_MAX) return false;
         const ptr = wasm._wb_save_buffer();
@@ -102,6 +113,40 @@ function syncRadio(next, gesture = false) {
     radio.play().catch(() => {});
 }
 
+// Decode the bundled WERS recording once. Only the current scene can start
+// playback, even if decoding finishes after an exit or a pause.
+let recording = null, decoding = false, wers = null, offset = 0, started = 0;
+function syncWers(racing) {
+    const play = racing && active() && audio && audio.state === "running" && !wasm._wb_drive_state(6);
+    if (!play) {
+        if (wers) {
+            offset = (offset + audio.currentTime - started) % recording.duration;
+            wers.stop();
+            wers = null;
+        }
+        if (!racing) offset = 0;
+        return;
+    }
+    if (wers) return;
+    if (!recording) {
+        if (!decoding) {
+            decoding = true;
+            audio.decodeAudioData(wasm.FS.readFile("/music/wers.mp3").buffer)
+                .then(buffer => { recording = buffer; })
+                .catch(error => console.warn("WERS playback unavailable", error));
+        }
+        return;
+    }
+    wers = audio.createBufferSource();
+    wers.buffer = recording;
+    wers.loop = true;
+    const volume = audio.createGain();
+    volume.gain.value = 0.55;
+    wers.connect(volume).connect(audio.destination);
+    started = audio.currentTime;
+    wers.start(0, offset);
+}
+
 function stopAudio() {
     syncRadio(0);
     for (const source of audioSources) {
@@ -113,7 +158,7 @@ function stopAudio() {
 }
 
 function fillAudio() {
-    if (!ready || !active() || !audio || audio.state !== "running") return;
+    if (!ready || !active() || !audio || audio.state !== "running" || (state() & RACE)) return;
     const now = audio.currentTime;
     if (nextAudio < now) nextAudio = now + 0.006;
     while (nextAudio < now + 0.05) {
@@ -176,7 +221,7 @@ function interrupted() {
 
 function shortcut(code) {
     const flags = state();
-    if (!ready || (flags & (TITLE | INTRO | DRIVE)) || finishing(flags)) return;
+    if (!ready || (flags & (TITLE | INTRO | ON_ROAD)) || finishing(flags)) return;
     if (code === "Tab") wasm._wb_action(1);
     else if (code === "Backspace") wasm._wb_action(2);
     else if (code === "F2") wasm._wb_action(3);
@@ -199,7 +244,7 @@ window.addEventListener("keydown", event => {
     if (blockedKeys.has(code) || event.repeat || keys.has(code)) return;
     keys.add(code); pulses.add(code);
     unlockAudio();
-    freshPress(code === "Escape" ? 27 : event.key.length === 1 ? event.key.toUpperCase().charCodeAt(0) : 0);
+    freshPress(code === "Escape" ? 27 : code === "Backspace" ? 8 : event.key.length === 1 ? event.key.toUpperCase().charCodeAt(0) : 0);
     shortcut(code);
 }, {passive: false});
 
@@ -209,17 +254,53 @@ window.addEventListener("keyup", event => {
     if (shortcuts.has(event.code) || keyMaps.some(map => map.has(event.code))) event.preventDefault();
 }, {passive: false});
 
-function point(event) {
+function paint(flags) {
+    const showPanel = !(flags & (TITLE | ON_ROAD));
+    if (showPanel !== repair || layoutChanged) {
+        repair = showPanel;
+        layoutChanged = false;
+        document.body.classList.toggle("repair", repair);
+        const bounds = canvas.getBoundingClientRect();
+        const normal = canvas.width * HEIGHT / WIDTH;
+        // Keep both quarter and eighth positions on whole backing pixels.
+        const height = repair ? Math.max(normal, 8 * Math.round(canvas.width * bounds.height / bounds.width / 8)) : normal;
+        if (height !== canvas.height) canvas.height = height;
+    }
+    const black = wasm._wb_paint(canvas.height);
+    if (black !== gutterFade) {
+        gutterFade = black;
+        document.body.style.setProperty("--shade", `rgba(0, 0, 0, ${black / 256})`);
+    }
+}
+
+function point(event, entry) {
     const bounds = canvas.getBoundingClientRect();
-    return {x: Math.floor((event.clientX - bounds.left) * WIDTH / bounds.width),
-        y: Math.floor((event.clientY - bounds.top) * HEIGHT / bounds.height)};
+    const scale = bounds.width / WIDTH;
+    const x = Math.floor((event.clientX - bounds.left) / scale);
+    const dy = event.clientY - bounds.top;
+    // Dialogue accepts an acknowledgement anywhere, including the gaps between bands.
+    if (!repair || (previousState & INTRO) || finishing(previousState))
+        return {x, y: Math.floor(dy * HEIGHT / bounds.height)};
+
+    // Invert the same rounded backing layout as garage_origin(). A drag keeps its original
+    // coordinate system even when it crosses the extended spokes or enters the shop.
+    const band = entry?.band ?? (dy >= bounds.height * 0.75);
+    const pixels = canvas.width / WIDTH;
+    const origin = (canvas.height - HEIGHT * pixels) * (band ? 0.875 : 0.25);
+    let y = Math.floor((dy * canvas.height / bounds.height - origin) / pixels);
+    if (!entry && (x < 0 || x >= WIDTH || (band ? y < 180 || y >= HEIGHT : y < 0 || y >= 120))) return null;
+    // On a very tall display the icons can be above row zero in an avatar's coordinates.
+    // Keep the full displacement while held and clamp in-viewport releases for the host.
+    if (dy >= 0 && dy < bounds.height && !(band && y < 0 && event.type === "pointermove"))
+        y = Math.max(0, Math.min(HEIGHT - 1, y));
+    return {x, y, band};
 }
 
 // Unlike pointerdown, mousedown also reports a second button pressed while another mouse button is held.
 // Every button can acknowledge dialogue; only the primary pointer below is a gameplay gesture or title Start.
 window.addEventListener("mousedown", event => {
     if (event.sourceCapabilities?.firesTouchEvents) return;
-    if (ready && active() && !(state() & DRIVE)) { unlockAudio(); freshPress(); }
+    if (ready && active() && !(state() & ON_ROAD)) { unlockAudio(); freshPress(); }
 });
 
 window.addEventListener("pointerdown", event => {
@@ -230,13 +311,14 @@ window.addEventListener("pointerdown", event => {
     const old = pointers.get(event.pointerId);
     if (old && old.down) return;
     const xy = point(event);
+    if (!xy) return;
     const entry = {id: event.pointerId, ...xy, pressX: xy.x, pressY: xy.y,
         down: true, shown: false, cancelled: !ready || !active(), slot: -1};
     pointers.set(event.pointerId, entry);
     if (!entry.cancelled) {
         unlockAudio();
         // Either dialogue also accepts a fresh third touch or a touch in the letterbox.
-        if (!(state() & DRIVE)) freshPress();
+        if (!(state() & ON_ROAD)) freshPress();
         entry.slot = slots.findIndex(slot => slot === null);
         if (entry.slot >= 0) slots[entry.slot] = entry;
     }
@@ -250,14 +332,14 @@ window.addEventListener("pointerdown", event => {
 window.addEventListener("pointermove", event => {
     const entry = pointers.get(event.pointerId);
     if (!entry || !entry.down) return;
-    Object.assign(entry, point(event));
+    Object.assign(entry, point(event, entry));
     event.preventDefault();
 }, {passive: false});
 
 window.addEventListener("pointerup", event => {
     const entry = pointers.get(event.pointerId);
     if (!entry) return;
-    Object.assign(entry, point(event));
+    Object.assign(entry, point(event, entry));
     entry.down = false;
     if (entry.cancelled || entry.slot < 0) pointers.delete(event.pointerId);
     event.preventDefault();
@@ -360,13 +442,14 @@ function animate(time) {
         const nextState = state();
         // A title selection belongs to the title even if the pointer is
         // still down on the first frame of the replay (and vice versa).
-        if ((nextState ^ previousState) & DRIVE) cancelPointers();
-        if (nextState & ~previousState & (COMPLETED | DELIVERED)) saveNow();
+        if ((nextState ^ previousState) & ON_ROAD) cancelPointers();
+        if (nextState & ~previousState & (COMPLETED | DELIVERED | MUSIC_WON | DUNKIN_DELIVERED)) saveNow();
         previousState = nextState;
         if (frames % 300 === 0) saveNow();
     }
-    if (count) wasm._wb_paint();
+    if (count) paint(previousState);
     syncRadio(wasm._radio_url());
+    syncWers(state() & RACE);
     fillAudio();
 }
 
@@ -384,16 +467,23 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("pagehide", interrupted);
 // A resize changes the picture-to-pointer transform; an old held gesture must not commit at stale coordinates.
-window.addEventListener("resize", cancelPointers);
+window.addEventListener("resize", () => { layoutChanged = true; cancelPointers(); });
 
 try {
     wasm = await createSuperTappetBros({canvas, locateFile: path => new URL(path, import.meta.url).href});
     if (!wasm._wb_init()) throw new Error("The Garage assets or game could not be initialized.");
-    loadSaved();
-    if (!wasm._wb_start(+delivered())) throw new Error("Driving with Soup could not be initialized.");
+    const restored = loadSaved();
+    const opened = savedFlag(OPENED_KEY);
+    if (!wasm._wb_start(+savedFlag(DRIVE_KEY), +savedFlag(MUSIC_KEY), +savedFlag(DUNKIN_KEY), +(opened || restored)))
+        throw new Error("Drivin' with Dunkin' could not be initialized.");
     ready = true;
     previousState = state();
-    wasm._wb_paint();
+    paint(previousState);
+    // Mark the first frame immediately, even if the player quits before the first autosave.
+    if (!opened) {
+        try { localStorage.setItem(OPENED_KEY, "1"); }
+        catch (_) { /* Storage may be disabled. Keep the game playable. */ }
+    }
     requestAnimationFrame(animate);
 } catch (error) {
     // The exported page deliberately contains only the canvas. Diagnostics belong in the browser console.
